@@ -108,31 +108,37 @@ jobs:
           ls -l dist
 
       - name: Verify signature is ours
+        env:
+          # 我们 keystore 证书的 SHA-256，签名身份跑偏时这里必须红。
+          EXPECTED_SHA256: "A4:0F:EF:B9:F1:0C:EA:E9:1E:78:6E:CB:9C:CF:E2:F0:69:97:31:A3:F5:B4:EA:78:34:F7:1C:CA:5C:BC:DE:E2"
         run: |
           set -euo pipefail
           BT=$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)
-          "$ANDROID_HOME/build-tools/$BT/apksigner" verify --print-certs \
-            ui/flutter/build/app/outputs/flutter-apk/app-release.apk | head -8
-          "$ANDROID_HOME/build-tools/$BT/apksigner" verify \
-            ui/flutter/dist/Gopeed-v${{ steps.ver.outputs.version }}-android-arm64-v8a.apk
+          out=$("$ANDROID_HOME/build-tools/$BT/apksigner" verify --print-certs \
+            ui/flutter/dist/Gopeed-v${{ steps.ver.outputs.version }}-android-arm64-v8a.apk)
+          echo "$out"
+          got=$(echo "$out" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          echo "signer=$got"
+          [ "$got" = "$EXPECTED_SHA256" ] || { echo "::error::APK 签名证书不是我们的 keystore（got: $got）"; exit 1; }
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           VERSION: ${{ steps.ver.outputs.version }}
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" ui/flutter/dist/* --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" ui/flutter/dist/* -R "$REPO" --clobber
           else
-            gh release create "$TAG" ui/flutter/dist/* \
+            gh release create "$TAG" ui/flutter/dist/* -R "$REPO" \
               --title "Gopeed ${VERSION} (android-weekly)" \
               --notes "自用周更包（上游 main + 我们的分支），自有 keystore 签名，versionCode 按日期递增。
           上游最新 tag: $(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo n/a)。" \
               --prerelease
           fi
           # 只留最近 8 个周更包
-          gh release list --limit 100 --json tagName,createdAt \
+          gh release list -R "$REPO" --limit 100 --json tagName,createdAt \
             --jq '[.[] | select(.tagName | startswith("android-weekly-"))] | sort_by(.createdAt) | reverse | .[8:] | .[].tagName' \
-            | while read -r old; do gh release delete "$old" --yes --cleanup-tag || true; done
+            | while read -r old; do gh release delete "$old" -R "$REPO" --yes --cleanup-tag || true; done
