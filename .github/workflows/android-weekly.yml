@@ -1,0 +1,138 @@
+name: android-weekly
+
+# 每周把上游 main + 我们未合并的分支合并成 android-weekly，再用自有 keystore
+# 打一个 release 签名的 APK，发布成 GitHub Release（tag: android-weekly-<日期>）。
+# 合并有冲突时只跳过那一条分支并打 warning，仍然构建当前分支状态，不会整天不出包。
+
+on:
+  schedule:
+    # 每周六 20:00 UTC = 周日 04:00 北京时间
+    - cron: "0 20 * * 6"
+  workflow_dispatch:
+
+concurrency:
+  group: android-weekly
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.27.4"
+  FLUTTER_VERSION: "3.41.6"
+  UPSTREAM_REPO: "GopeedLab/gopeed"
+  TARGET_BRANCH: "android-weekly"
+  # 我们自己还没被上游合并的分支，按顺序合并；已合并的分支留着也无害。
+  OUR_BRANCHES: "feat/mobile-density-tokens fix/remember-default-download-dir"
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+
+      - name: Sync with upstream and our branches
+        run: |
+          set -x
+          git config user.name "gopeed-weekly-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream main
+          git fetch --tags upstream
+
+          git merge --no-edit upstream/main || {
+            echo "::warning::upstream/main 与 ${TARGET_BRANCH} 冲突，保留上一版基线继续构建"
+            git merge --abort
+          }
+          for b in ${OUR_BRANCHES}; do
+            git merge --no-edit "origin/${b}" || {
+              echo "::warning::分支 ${b} 与 ${TARGET_BRANCH} 冲突，跳过这条分支"
+              git merge --abort
+            }
+          done
+
+          git push origin "HEAD:${TARGET_BRANCH}" || echo "::warning::推送 ${TARGET_BRANCH} 失败（继续构建本地状态）"
+
+      - name: Resolve version
+        id: ver
+        run: |
+          base=$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo "v0.0.0")
+          base=${base#v}
+          day=$(date -u +%Y%m%d)
+          echo "version=${base}-w${day}" >> "$GITHUB_OUTPUT"
+          echo "build=$(( 10#${day} ))" >> "$GITHUB_OUTPUT"
+          echo "tag=android-weekly-${day}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: actions/setup-java@v3
+        with:
+          distribution: "zulu"
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - name: Build signed APK
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD_NO: ${{ steps.ver.outputs.build }}
+          APK_KEYSTORE: ${{ secrets.APK_KEYSTORE }}
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+          APK_STORE_PASSWORD: ${{ secrets.APK_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go get golang.org/x/mobile/bind
+          gomobile init
+          gomobile bind -tags nosqlite \
+            -ldflags="-w -s -checklinkname=0 -extldflags=-Wl,-z,max-page-size=16384 -X github.com/GopeedLab/gopeed/pkg/base.Version=${VERSION}" \
+            -o ui/flutter/android/app/libs/libgopeed.aar -target=android -androidapi 21 -javapkg=com.gopeed \
+            github.com/GopeedLab/gopeed/bind/mobile
+          cd ui/flutter
+          # 每次发布用日期当 versionCode，保证手机上能覆盖安装成「升级」。
+          sed -i -E "s/^version: .*/version: ${VERSION}+${BUILD_NO}/" pubspec.yaml
+          grep -n "^version:" pubspec.yaml
+          printf '%s' "$APK_KEYSTORE" | base64 -di > android/app/upload-keystore.jks
+          flutter build apk
+          flutter build apk --split-per-abi
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/Gopeed-v${VERSION}-android.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/Gopeed-v${VERSION}-android-armeabi-v7a.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/Gopeed-v${VERSION}-android-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "dist/Gopeed-v${VERSION}-android-x86_64.apk"
+          ls -l dist
+
+      - name: Verify signature is ours
+        run: |
+          set -euo pipefail
+          BT=$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)
+          "$ANDROID_HOME/build-tools/$BT/apksigner" verify --print-certs \
+            ui/flutter/build/app/outputs/flutter-apk/app-release.apk | head -8
+          "$ANDROID_HOME/build-tools/$BT/apksigner" verify \
+            ui/flutter/dist/Gopeed-v${{ steps.ver.outputs.version }}-android-arm64-v8a.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ui/flutter/dist/* --clobber
+          else
+            gh release create "$TAG" ui/flutter/dist/* \
+              --title "Gopeed ${VERSION} (android-weekly)" \
+              --notes "自用周更包（上游 main + 我们的分支），自有 keystore 签名，versionCode 按日期递增。
+          上游最新 tag: $(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo n/a)。" \
+              --prerelease
+          fi
+          # 只留最近 8 个周更包
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("android-weekly-"))] | sort_by(.createdAt) | reverse | .[8:] | .[].tagName' \
+            | while read -r old; do gh release delete "$old" --yes --cleanup-tag || true; done
