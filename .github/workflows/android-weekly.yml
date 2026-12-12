@@ -110,14 +110,14 @@ jobs:
       - name: Verify signature is ours
         env:
           # 我们 keystore 证书的 SHA-256，签名身份跑偏时这里必须红。
-          EXPECTED_SHA256: "A4:0F:EF:B9:F1:0C:EA:E9:1E:78:6E:CB:9C:CF:E2:F0:69:97:31:A3:F5:B4:EA:78:34:F7:1C:CA:5C:BC:DE:E2"
+          EXPECTED_SHA256: "a40fefb9f10ceae91e786ecb9ccfe2f0699731a3f5b4ea7834f71cca5cbcdee2"
         run: |
           set -euo pipefail
           BT=$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)
           out=$("$ANDROID_HOME/build-tools/$BT/apksigner" verify --print-certs \
             ui/flutter/dist/Gopeed-v${{ steps.ver.outputs.version }}-android-arm64-v8a.apk)
           echo "$out"
-          got=$(echo "$out" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          got=$(echo "$out" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
           echo "signer=$got"
           [ "$got" = "$EXPECTED_SHA256" ] || { echo "::error::APK 签名证书不是我们的 keystore（got: $got）"; exit 1; }
 
